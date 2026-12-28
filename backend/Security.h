@@ -1,6 +1,7 @@
 #pragma once
 #include <drogon/drogon.h>
 #include <arpa/inet.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -23,6 +24,18 @@ inline std::string clientIp(const drogon::HttpRequestPtr &req) {
     }
     return peer;
 }
+// The first `prefix` bits of an IPv6 address, or the whole IPv4 address. One IPv6
+// subscriber has at least 2^64 addresses, so a full address does not identify a client.
+inline std::string network(const std::string &ip, int prefix) {
+    unsigned char address[16];
+    if (inet_pton(AF_INET6, ip.c_str(), address) != 1) return ip;
+    static const unsigned char mapped[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+    char text[INET6_ADDRSTRLEN];
+    if (std::equal(mapped, mapped + 12, address))
+        return inet_ntop(AF_INET, address + 12, text, sizeof(text)) ? text : ip;
+    std::fill(address + prefix / 8, address + 16, 0);
+    return inet_ntop(AF_INET6, address, text, sizeof(text)) ? std::string(text) + "/" + std::to_string(prefix) : ip;
+}
 class Limiter {
     struct Bucket { double tokens; std::chrono::steady_clock::time_point last; };
     std::mutex mutex;
@@ -32,9 +45,12 @@ public:
     bool allow(const std::string &key, double rate, double burst) {
         std::lock_guard<std::mutex> lock(mutex);
         auto now = std::chrono::steady_clock::now();
-        if (now - lastCleanup > std::chrono::minutes(1)) {
+        // A refilled bucket carries no information. Dropping it keeps the table small,
+        // so many short-lived clients cannot lock out everybody else.
+        if (now - lastCleanup > std::chrono::seconds(buckets.size() >= 10000 ? 1 : 60)) {
             for (auto it = buckets.begin(); it != buckets.end();) {
-                if (now - it->second.last > std::chrono::minutes(10)) it = buckets.erase(it);
+                const auto idle = std::chrono::duration<double>(now - it->second.last).count();
+                if (it->second.tokens + idle * rate >= burst) it = buckets.erase(it);
                 else ++it;
             }
             lastCleanup = now;

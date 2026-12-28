@@ -9,7 +9,7 @@
   import MarkdownPreview from './MarkdownPreview.svelte';
   const dispatch = createEventDispatcher();
   const DRAFT_KEY = 'pastebox-public-draft-v1';
-  let title = '', content = '', language = 'plaintext', visibility = 'public', expiresIn = '', password = '', tags = '';
+  let title = '', content = '', language = 'plaintext', visibility = 'public', expiresIn = '30d', password = '', tags = '';
   let previewing = false;
   let burnAfterRead = false, submitting = false, error = '', passwordError = '', template = '', wrap = false;
   let indentWithTab = true;
@@ -128,7 +128,7 @@
       <div class="panel settings-panel"><div class="panel-heading"><span class="panel-label">Make it yours</span><span class="muted" style="font-size:11px">01 — SETTINGS</span></div><div class="settings-body">
         <label class="field"><span>Language</span><select bind:value={language} aria-label="Language">{#each LANGUAGES as lang}<option value={lang}>{lang === 'plaintext' ? 'Plain text' : lang}</option>{/each}</select></label>
         <label class="field"><span>Visibility</span><select bind:value={visibility} aria-label="Paste visibility"><option value="public">Public · anyone can discover</option><option value="unlisted">Unlisted · link access</option><option value="private">Private · only your owner key</option></select><small>{visibility === 'private' ? 'Only your owner key can open this paste. A reading password does not grant private access.' : visibility === 'unlisted' ? 'Hidden from Explore. Anyone with the link can read unless you set a password.' : 'Your title and tags appear in Explore. Avoid sharing personal information.'}</small></label>
-        <label class="field"><span>Expiration</span><select bind:value={expiresIn} aria-label="Paste expiration"><option value="">Keep forever</option><option value="1h">After 1 hour</option><option value="24h">After 24 hours</option><option value="7d">After 7 days</option><option value="30d">After 30 days</option></select></label>
+        <label class="field"><span>Expiration</span><select bind:value={expiresIn} aria-label="Paste expiration"><option value="1h">After 1 hour</option><option value="24h">After 24 hours</option><option value="7d">After 7 days</option><option value="30d">After 30 days</option><option value="never">Keep forever</option></select></label>
         {#if visibility !== 'private'}<label class="field"><span>Password <span class="muted">(optional)</span></span><input type="password" bind:value={password} on:blur={validatePassword} placeholder="Add a little privacy" aria-label="Password protection" maxlength="256" autocomplete="new-password" aria-invalid={Boolean(passwordError)} aria-describedby={passwordError ? 'pw-error' : undefined}/>{#if passwordError}<small id="pw-error" class="error-text">{passwordError}</small>{/if}</label>{/if}
         <label class="field"><span>Tags <span class="muted">(optional)</span></span><input bind:value={tags} placeholder="api, tutorial, useful" aria-label="Tags" maxlength="500"/><small>Comma separated · up to 10 tags</small></label>
         <label class="checkbox-row"><input type="checkbox" bind:checked={burnAfterRead} aria-label="Burn after read"/><span><strong>Burn after read</strong><small>Reveal once. Then it’s gone.</small></span><Icon name="clock" size={15}/></label>

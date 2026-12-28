@@ -2,14 +2,16 @@
 #include <drogon/orm/DbClient.h>
 #include <fstream>
 #include "Security.h"
+#include "Storage.h"
 
 void initDatabase() {
     auto db = drogon::app().getDbClient();
     db->execSqlSync("PRAGMA journal_mode=WAL");
     db->execSqlSync("PRAGMA foreign_keys=ON");
     db->execSqlSync("PRAGMA busy_timeout=5000");
-    // Bound database growth (256 MiB with the default 4 KiB page size).
-    db->execSqlSync("PRAGMA max_page_count=65536");
+    // Bound database growth (256 MiB by default). Storage.h divides this capacity.
+    db->execSqlSync("PRAGMA max_page_count=" + std::to_string(storage::maxPages()));
+    storage::clientKey(); // create or check it at startup, not on the first request
     db->execSqlSync(
         "CREATE TABLE IF NOT EXISTS pastes (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT 'Untitled',"
         "content TEXT NOT NULL, language TEXT NOT NULL DEFAULT 'plaintext',"
@@ -21,7 +23,8 @@ void initDatabase() {
         {"expires_at", "DATETIME"}, {"password_hash", "TEXT"},
         {"burn_after_read", "INTEGER DEFAULT 0"}, {"visibility", "TEXT DEFAULT 'public'"},
         {"parent_id", "TEXT"}, {"owner_hash", "TEXT"}, {"updated_at", "DATETIME"},
-        {"revision", "INTEGER NOT NULL DEFAULT 1"}
+        {"revision", "INTEGER NOT NULL DEFAULT 1"},
+        {"client_hash", "TEXT"}, {"bytes", "INTEGER NOT NULL DEFAULT 0"}
     };
     for (const auto &[name, type] : additions) {
         bool found = false;
@@ -34,6 +37,16 @@ void initDatabase() {
         "paste_id TEXT NOT NULL, revision INTEGER NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,"
         "language TEXT NOT NULL, tags_json TEXT NOT NULL, saved_at DATETIME NOT NULL,"
         "PRIMARY KEY(paste_id,revision), FOREIGN KEY(paste_id) REFERENCES pastes(id) ON DELETE CASCADE)");
+    if (db->execSqlSync("SELECT 1 FROM pragma_table_info('paste_revisions') WHERE name='bytes'").empty())
+        db->execSqlSync("ALTER TABLE paste_revisions ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0");
+    // Rows from before this accounting. Their owners keep them; only the size is filled in.
+    for (const std::string table : {"pastes", "paste_revisions"})
+        db->execSqlSync("UPDATE " + table + " SET bytes=length(CAST(content AS BLOB))+" +
+                        std::to_string(storage::ROW_COST) + " WHERE bytes=0");
+    // Covering indexes: the sums never read paste contents.
+    db->execSqlSync("CREATE INDEX IF NOT EXISTS idx_pastes_client ON pastes(client_hash,id,bytes)");
+    db->execSqlSync("CREATE INDEX IF NOT EXISTS idx_pastes_retention ON pastes(expires_at,id,bytes)");
+    db->execSqlSync("CREATE INDEX IF NOT EXISTS idx_revisions_bytes ON paste_revisions(paste_id,bytes)");
     // Keep lifecycle cleanup active even for an operator/legacy connection that
     // has not enabled SQLite's connection-local foreign_keys pragma.
     db->execSqlSync("CREATE TRIGGER IF NOT EXISTS delete_paste_metadata AFTER DELETE ON pastes BEGIN "
@@ -69,7 +82,7 @@ int main() {
             req->getHeader("Sec-Fetch-Site") == "cross-site")) {
             callback(security::error(drogon::k403Forbidden, "Request origin or required header is invalid")); return;
         }
-        const auto ip = security::clientIp(req);
+        const auto ip = security::network(security::clientIp(req), 64);
         if (!requests.allow(ip, 10, 30) || (mutation && !writes.allow(ip, 0.5, 12))) {
             auto response = security::error(drogon::k429TooManyRequests, "Too many requests. Please try again shortly.");
             response->addHeader("Retry-After", mutation ? "2" : "1");
