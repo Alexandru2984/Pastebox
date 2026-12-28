@@ -5,6 +5,7 @@ Never accepts an external base URL and never touches the production database.
 import argparse
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -392,7 +393,113 @@ class API(unittest.TestCase):
         self.assertEqual(self.request('/api/health')[0],200)
         self.assertEqual(self.request('/api/pastes/'+owned['id'],token=owned['owner_token'])[0],200)
 
-    def start_server(self):
+    # A 4096-page database: 16 MiB in total, 1 MiB for each client, 64 KiB above 75% use.
+    def small_storage(self):
+        self.start_server(PASTEBOX_MAX_PAGES='4096')
+
+    def fill(self, ip, size=250_000, tries=12, **options):
+        """Create pastes as one client until it is refused. Returns the accepted ones and the refusal."""
+        self.ip, accepted = ip, []
+        for _ in range(tries):
+            code, body, _ = self.request(method='POST', data={'content': 'x'*size, **options})
+            if code != 201:
+                return accepted, code, body['error']
+            accepted.append(body)
+        return accepted, None, ''
+
+    def test_one_client_cannot_take_the_storage_of_others(self):
+        self.small_storage()
+        accepted, code, error = self.fill('192.0.2.200', expires_in='never')
+        self.assertEqual((len(accepted), code), (4, 429))
+        self.assertIn('storage share', error)
+        self.ip = '192.0.2.201'
+        self.create(content='another client')
+        # Forks and edits use the same share, and a deletion gives it back.
+        self.ip = '192.0.2.200'
+        first = accepted[0]
+        route = '/api/pastes/' + first['id']
+        self.assertEqual(self.request(route + '/fork', 'POST', {})[0], 429)
+        self.assertEqual(self.request(route, 'PUT', {'title': 'copy'}, token=first['owner_token'], headers={'If-Match': f'"paste-{first["id"]}-v1"'})[0], 429)
+        self.assertEqual(self.request(route, 'DELETE', token=first['owner_token'])[0], 200)
+        self.create(content='x'*200_000)
+
+    def test_concurrent_requests_cannot_exceed_one_share(self):
+        self.small_storage()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            codes = list(pool.map(lambda _: self.request(method='POST', data={'content': 'x'*250_000})[0], range(10)))
+        self.assertEqual((codes.count(201), codes.count(429)), (4, 6), codes)
+
+    def test_ipv6_network_is_one_client_and_a_forged_header_is_ignored(self):
+        self.small_storage()
+        for number in range(4):
+            self.ip = f'2001:db8:1:{number}::{number + 1}'
+            self.create(content='x'*250_000)
+        self.ip = '2001:db8:1:ffff::1'
+        forged = {'X-Forwarded-For': '198.51.100.9', 'CF-Connecting-IP': '198.51.100.9'}
+        self.assertEqual(self.request(method='POST', data={'content': 'x'*250_000}, headers=forged)[0], 429)
+        self.ip = '2001:db8:2::1'
+        self.create(content='x'*250_000)
+
+    def test_permanent_content_leaves_half_and_pressure_keeps_room_for_new_clients(self):
+        self.small_storage()
+        refused = [self.fill(f'198.51.100.{number}', expires_in='never')[1] for number in range(9)]
+        self.assertEqual(refused[:7], [429]*7)
+        self.assertEqual(refused[-1], 409)
+        self.ip = '203.0.113.1'
+        self.assertEqual(self.request(method='POST', data={'content': 'x'*250_000, 'expires_in': 'never'})[0], 409)
+        self.create(content='x'*250_000)
+        for number in range(10, 20):
+            self.fill(f'198.51.100.{number}')
+        with sqlite3.connect(self.database) as connection:
+            used = connection.execute('SELECT page_count*4096 FROM pragma_page_count').fetchone()[0]
+        self.assertGreater(used, 11*1024*1024)
+        self.assertLess(used, 13*1024*1024)
+        self.ip = '203.0.113.2'
+        self.assertEqual(self.request(method='POST', data={'content': 'x'*250_000})[0], 429)
+        paste = self.create(content='a normal snippet')
+        self.assertEqual(self.request('/api/pastes/' + paste['id'])[1]['content'], 'a normal snippet')
+
+    def test_new_pastes_expire_by_default_and_old_ones_keep_their_retention(self):
+        def days(paste):
+            with sqlite3.connect(self.database) as connection:
+                return connection.execute("SELECT julianday(expires_at)-julianday('now') FROM pastes WHERE id=?", (paste['id'],)).fetchone()[0]
+        self.assertAlmostEqual(days(self.create()), 30, delta=0.01)
+        self.assertAlmostEqual(days(self.create(expires_in='7d')), 7, delta=0.01)
+        self.assertIsNone(days(self.create(expires_in='never')))
+        self.assertIsNone(days(self.create(expires_in='')))
+        self.assertIsNone(days({'id': 'legacyPlain'}))
+        self.assertEqual(self.request('/api/pastes/legacyPlain')[1]['content'], 'fixture')
+
+    def test_accounting_matches_the_stored_rows_and_hides_addresses(self):
+        paste = self.create(content='😀'*10)
+        route = '/api/pastes/' + paste['id']
+        self.assertEqual(self.request(route, 'PUT', {'content': 'short'}, token=paste['owner_token'], headers={'If-Match': f'"paste-{paste["id"]}-v1"'})[0], 200)
+        with sqlite3.connect(self.database) as connection:
+            for table in ('pastes', 'paste_revisions'):
+                self.assertEqual(connection.execute(f'SELECT count(*) FROM {table} WHERE bytes<>length(CAST(content AS BLOB))+4096').fetchone()[0], 0)
+            stored = connection.execute('SELECT client_hash FROM pastes WHERE id=?', (paste['id'],)).fetchone()[0]
+        self.assertRegex(stored, '^[0-9a-f]{32}$')
+        self.assertNotIn(self.ip, stored)
+        self.assertNotIn('client_hash', self.request(route)[1])
+        key = Path(self.database).parent / 'client.key'
+        self.assertEqual((key.stat().st_mode & 0o777, key.stat().st_size), (0o600, 32))
+
+    def test_many_addresses_do_not_lock_out_other_clients(self):
+        host = self.base.removeprefix('http://')
+        def visit(worker):
+            connection = None
+            for number in range(1300):
+                if number % 90 == 0:
+                    connection = http.client.HTTPConnection(host, timeout=15)
+                connection.request('GET', '/api/health', headers={'X-Real-IP': f'2001:db8:{worker:x}:{number:x}::1'})
+                connection.getresponse().read()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(visit, range(8)))
+        time.sleep(1.1)
+        self.ip = '203.0.113.77'
+        self.assertEqual(self.request('/api/health')[0], 200)
+
+    def start_server(self, **settings):
         directory = tempfile.TemporaryDirectory(prefix='pastebox-regression-')
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -411,7 +518,7 @@ class API(unittest.TestCase):
             connection.execute("INSERT INTO pastes(id,content) VALUES('legacyPlain','fixture')")
             connection.execute("INSERT INTO pastes(id,content,visibility) VALUES('legacyPrivate','fixture','private')")
             connection.execute("INSERT INTO pastes(id,content,password_hash) VALUES('legacyPassword','fixture',?)",(hashlib.sha256(b'old-password').hexdigest(),))
-        env = {**os.environ,'PASTEBOX_CONFIG':str(root/'config.json'),'PASTEBOX_TRUST_PROXY':'1','PASTEBOX_ORIGIN':ORIGIN}
+        env = {**os.environ,'PASTEBOX_CONFIG':str(root/'config.json'),'PASTEBOX_TRUST_PROXY':'1','PASTEBOX_ORIGIN':ORIGIN,**settings}
         self.base = f'http://127.0.0.1:{port}'
         self.database = str(root/'test.db')
         logfile = (root/'server.log').open('w+')

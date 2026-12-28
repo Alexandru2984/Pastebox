@@ -70,7 +70,7 @@ PASTEBOX_TEST_PUBLIC=/tmp/pastebox-public npm run test:e2e
 
 Each Python API case creates its own server/database, including fresh process-wide quotas. It does not accept a remote base URL. `backend/test.sh /path/to/test-build/backend` runs this same isolated suite; the old production-default shell tests have been replaced. Each Playwright case also starts a separate disposable backend on an automatically selected loopback port. Desktop/mobile tests keep production throttles enabled and do not retry failed mutations.
 
-Current suites: 99 frontend cases, 28 API security/lifecycle cases and 18 desktop/mobile browser flows. The generated Drogon placeholder test is excluded from the verification count.
+Current suites: 99 frontend cases, 35 API security/lifecycle cases and 18 desktop/mobile browser flows. The generated Drogon placeholder test is excluded from the verification count.
 
 GitHub Actions performs clean installs, hardened C++ build, API regressions, frontend tests/build, dependency audit and browser flows. Actions are pinned to commit SHAs; credentials are read-only and there is no deployment or production secret in CI. Dependabot opens weekly dependency update PRs. A workflow file is not evidence that remote CI has already run.
 
@@ -101,7 +101,7 @@ Edits, restoration and history clearing require `If-Match` with the current JSON
 
 Each successful edit stores the prior title/content/language/tags. History is owner-only even when current content is public. Restoring never rolls back passwords, owner keys, visibility or expiry. One-time pastes cannot be edited and never retain snapshots; forks start with empty history. Deletion/expiration cleans historical rows. Clearing history removes active rows; backups and SQLite storage pages may retain older bytes.
 
-Create fields: `content`, `title`, `language`, `visibility`, `password`, `expires_in` (`1h`, `24h`, `7d`, `30d` or empty), `burn_after_read`, `tags`. Content limit: 512 KiB **UTF-8 bytes**; title: 200 bytes; tags: up to 10, each 50 bytes. The 4 MiB transport limit allows JSON escaping overhead. Reading passwords have a compatibility minimum of 4 bytes; use a long, unique passphrase.
+Create fields: `content`, `title`, `language`, `visibility`, `password`, `expires_in` (`1h`, `24h`, `7d`, `30d` or `never`; 30 days when omitted), `burn_after_read`, `tags`. Content limit: 512 KiB **UTF-8 bytes**; title: 200 bytes; tags: up to 10, each 50 bytes. The 4 MiB transport limit allows JSON escaping overhead. Reading passwords have a compatibility minimum of 4 bytes; use a long, unique passphrase.
 
 A one-time read first returns `409` with `burn_confirmation_required`; explicitly send `X-Confirm-Burn: yes` to reveal. Wrong/missing passwords return a challenge without content; missing-password prompts do not consume the guess budget. `429` includes `Retry-After`. Public listing searches metadata only and retrieves one extra row to determine `has_more` correctly.
 
@@ -111,6 +111,8 @@ A one-time read first returns `409` with `burn_confirmation_required`; explicitl
 
 - `PASTEBOX_ORIGIN`: allowed browser origin, default `https://pastebox.micutu.com`.
 - `PASTEBOX_TRUST_PROXY=1`: opt-in loopback proxy trust. Enable only when nginx overwrites `X-Real-IP`. Forwarded-for chains are ignored.
+- Storage is shared fairly (`backend/Storage.h`). One client, meaning one IPv4 address or one IPv6 /48, holds at most 1/16 of the 256 MiB database (16 MiB), revisions included. Above 75% use the share drops to 1 MiB. Content without an expiration holds at most half of the database, so the rest always frees itself within 30 days. People behind one NAT address share one allowance.
+- To count a client's storage, each paste stores a keyed hash of its network. The key is in `client.key` next to the database, outside the database backups. If the key is lost, new pastes start with fresh allowances; nothing else changes. Pastes from before this rule keep their retention and belong to no client.
 - Request, write and password budgets have bounded in-memory state and reset on restart. Scrypt also has a process-wide budget (4 derivations/second, burst 8); distributed excess receives `429` with `Retry-After: 1`. Owner-key reads and unprotected operations do not need a password derivation. Database growth is capped at 65,536 pages, about 256 MiB with default 4 KiB pages; logs/WAL/backups need separate disk monitoring.
 - Production retains the existing dedicated service user and systemd restrictions. This release does not upgrade shared host libraries or modify other applications.
 

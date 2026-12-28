@@ -1,5 +1,6 @@
 #include "PasteController.h"
 #include "../Security.h"
+#include "../Storage.h"
 #include <drogon/orm/DbClient.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -96,7 +97,7 @@ void authorize(const Row &row, const HttpRequestPtr &req, bool write = false, co
     if (password.empty()) throw Failure{k404NotFound, "This paste requires a password.", true};
     if (password.size() > 256) fail(k400BadRequest, "Password is too long");
     static security::Limiter guesses;
-    if (!guesses.allow(security::clientIp(req), 1.0 / 12, 5))
+    if (!guesses.allow(security::network(security::clientIp(req), 64), 1.0 / 12, 5))
         fail(k429TooManyRequests, "Too many password attempts. Try again in a minute.");
     if (!verifyPassword(stored, password)) throw Failure{k404NotFound, "Incorrect password or unavailable paste.", true};
     if (stored.rfind("scrypt$", 0) != 0) {
@@ -138,7 +139,7 @@ Json::Value body(const HttpRequestPtr &req) {
     }
     if (json->isMember("expires_in")) {
         auto v = (*json)["expires_in"].asString();
-        if (v != "" && v != "1h" && v != "24h" && v != "7d" && v != "30d") fail(k400BadRequest, "Invalid expiration");
+        if (v != "" && v != "never" && v != "1h" && v != "24h" && v != "7d" && v != "30d") fail(k400BadRequest, "Invalid expiration");
     }
     if (json->isMember("tags")) {
         const auto &tags = (*json)["tags"];
@@ -153,8 +154,9 @@ Json::Value body(const HttpRequestPtr &req) {
     }
     return *json;
 }
+// Without a choice a paste lasts 30 days. "never" (or "", from older clients) keeps it.
 std::string expiry(const Json::Value &json) {
-    const auto in = json.get("expires_in", "").asString();
+    const auto in = json.get("expires_in", "30d").asString();
     if (in == "1h") return "+1 hour";
     if (in == "24h") return "+1 day";
     if (in == "7d") return "+7 days";
@@ -183,6 +185,17 @@ Json::Value serialize(const Row &row, const DbClientPtr &db, bool includeContent
     json["tags"] = list;
     return json;
 }
+void reserve(const DbClientPtr &db, const std::string &client, int64_t bytes, bool permanent) {
+    switch (storage::check(db, client, bytes, permanent)) {
+    case storage::Verdict::ok: return;
+    case storage::Verdict::clientFull:
+        throw Failure{k429TooManyRequests, "Your network has used its storage share. Delete a paste or wait until one expires.", false, false, false, "3600"};
+    case storage::Verdict::permanentFull:
+        throw Failure{k409Conflict, "Permanent storage is full. Choose an expiration for this paste."};
+    case storage::Verdict::full:
+        throw Failure{k503ServiceUnavailable, "PasteBox is full. Please try again after some pastes expire."};
+    }
+}
 std::string revisionTag(const std::string &id, int64_t revision) {
     return "\"paste-" + id + "-v" + std::to_string(revision) + "\"";
 }
@@ -207,13 +220,19 @@ int revisionNumber(const std::string &text) {
         fail(k404NotFound,"Revision not found");
     return number;
 }
+// An edit also stores the previous version. It counts against the paste's own client,
+// or against the editor for pastes that predate this accounting.
+void reserveEdit(const HttpRequestPtr &req, const DbClientPtr &db, const Row &row, const std::string &content) {
+    const auto stored = value(row,"client_hash");
+    reserve(db,stored.empty() ? storage::client(req) : stored,storage::cost(content),value(row,"expires_at").empty());
+}
 void snapshot(const Row &row, const DbClientPtr &db) {
     auto json = serialize(row,db,false);
     Json::StreamWriterBuilder writer; writer["indentation"] = "";
     const std::string saved = value(row,"updated_at").empty() ? value(row,"created_at") : value(row,"updated_at");
-    db->execSqlSync("INSERT INTO paste_revisions(paste_id,revision,title,content,language,tags_json,saved_at) VALUES(?,?,?,?,?,?,?)",
+    db->execSqlSync("INSERT INTO paste_revisions(paste_id,revision,title,content,language,tags_json,saved_at,bytes) VALUES(?,?,?,?,?,?,?,?)",
         value(row,"id"),row["revision"].as<int64_t>(),value(row,"title"),value(row,"content"),value(row,"language"),
-        Json::writeString(writer,json["tags"]),saved);
+        Json::writeString(writer,json["tags"]),saved,storage::cost(value(row,"content")));
     db->execSqlSync("DELETE FROM paste_revisions WHERE paste_id=? AND revision NOT IN "
         "(SELECT revision FROM paste_revisions WHERE paste_id=? ORDER BY revision DESC LIMIT ?)",value(row,"id"),value(row,"id"),HISTORY_LIMIT);
 }
@@ -271,9 +290,12 @@ void PasteController::createPaste(const HttpRequestPtr &req, Callback &&callback
         auto password = json.get("password", "").asString();
         auto hash = password.empty() ? "" : hashPassword(password);
         auto token = randomToken(); auto id = randomToken(8);
-        transaction(std::move(callback), [json,hash,token,id](const DbClientPtr &db) {
-            db->execSqlSync("INSERT INTO pastes(id,title,content,language,visibility,burn_after_read,password_hash,owner_hash,expires_at) "
-                "VALUES(?,?,?,?,?,?,?,?,datetime('now',nullif(?,'')))", id,
+        const auto client = storage::client(req);
+        transaction(std::move(callback), [json,hash,token,id,client](const DbClientPtr &db) {
+            const auto bytes = storage::cost(json["content"].asString());
+            reserve(db,client,bytes,expiry(json).empty());
+            db->execSqlSync("INSERT INTO pastes(client_hash,bytes,id,title,content,language,visibility,burn_after_read,password_hash,owner_hash,expires_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,datetime('now',nullif(?,'')))", client,bytes,id,
                 json.get("title","Untitled").asString(),json["content"].asString(),json.get("language","plaintext").asString(),
                 json.get("visibility","public").asString(),json.get("burn_after_read",false).asBool() ? 1 : 0,hash,digest(token),expiry(json));
             tags(db,id,json);
@@ -310,9 +332,10 @@ void PasteController::updatePaste(const HttpRequestPtr &req, Callback &&callback
         transaction(std::move(callback),[req,id,json](const DbClientPtr &db) {
             auto row = find(db,id); authorize(row,req,true); historyAllowed(row); requireRevision(req,row);
             if (row["revision"].as<int64_t>() >= 2147483647) fail(k409Conflict,"Revision limit reached");
-            snapshot(row,db);
-            auto updated = db->execSqlSync("UPDATE pastes SET title=?,content=?,language=?,visibility=?,updated_at=CURRENT_TIMESTAMP,revision=revision+1 WHERE id=? AND revision=?",
-                json.get("title",value(row,"title")).asString(),json.get("content",value(row,"content")).asString(),
+            const auto content = json.get("content",value(row,"content")).asString();
+            reserveEdit(req,db,row,content); snapshot(row,db);
+            auto updated = db->execSqlSync("UPDATE pastes SET bytes=?,title=?,content=?,language=?,visibility=?,updated_at=CURRENT_TIMESTAMP,revision=revision+1 WHERE id=? AND revision=?",
+                storage::cost(content),json.get("title",value(row,"title")).asString(),content,
                 json.get("language",value(row,"language")).asString(),json.get("visibility",value(row,"visibility")).asString(),id,row["revision"].as<int64_t>());
             if (updated.affectedRows() != 1) fail(k412PreconditionFailed,"A newer version was saved. Your changes have not been applied.");
             tags(db,id,json); return versioned(serialize(find(db,id),db,false));
@@ -327,8 +350,8 @@ void PasteController::forkPaste(const HttpRequestPtr &req, Callback &&callback, 
         auto json = body(req);
         if (json.isMember("password") || json.isMember("expires_in") || json.isMember("burn_after_read"))
             fail(k400BadRequest,"Forks inherit protection and expiration");
-        const auto newId = randomToken(8), token = randomToken();
-        transaction(std::move(callback),[req,id,json,newId,token](const DbClientPtr &db) {
+        const auto newId = randomToken(8), token = randomToken(), client = storage::client(req);
+        transaction(std::move(callback),[req,id,json,newId,token,client](const DbClientPtr &db) {
             auto row = find(db,id); authorize(row,req,false,db);
             if (row["burn_after_read"].as<int>() != 0) fail(k409Conflict,"One-time pastes cannot be forked");
             // Authorization can upgrade a legacy password verifier in this transaction.
@@ -342,10 +365,12 @@ void PasteController::forkPaste(const HttpRequestPtr &req, Callback &&callback, 
                 visibility = next;
             }
             const std::string parent = value(row,"visibility") == "public" && value(row,"password_hash").empty() ? id : "";
-            db->execSqlSync("INSERT INTO pastes(id,title,content,language,visibility,password_hash,owner_hash,parent_id,expires_at) "
-                "VALUES(?,?,?,?,?,?,?,?,nullif(?,''))",newId,
+            const auto content = json.get("content",value(row,"content")).asString();
+            reserve(db,client,storage::cost(content),value(row,"expires_at").empty());
+            db->execSqlSync("INSERT INTO pastes(client_hash,bytes,id,title,content,language,visibility,password_hash,owner_hash,parent_id,expires_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,nullif(?,''))",client,storage::cost(content),newId,
                 json.get("title",(value(row,"title").size() <= 192 ? "Fork of " + value(row,"title") : value(row,"title"))).asString(),
-                json.get("content",value(row,"content")).asString(),json.get("language",value(row,"language")).asString(),
+                content,json.get("language",value(row,"language")).asString(),
                 visibility,passwordHash,digest(token),
                 parent,value(row,"expires_at"));
             db->execSqlSync("INSERT INTO tags(paste_id,tag) SELECT ?,tag FROM tags WHERE paste_id=?",newId,id);
@@ -453,9 +478,10 @@ void PasteController::restoreRevision(const HttpRequestPtr &req, Callback &&call
             if (current["revision"].as<int64_t>() >= 2147483647) fail(k409Conflict,"Revision limit reached");
             auto rows = db->execSqlSync("SELECT * FROM paste_revisions WHERE paste_id=? AND revision=?",id,number);
             if (rows.empty()) fail(k404NotFound,"Revision not found");
-            const auto saved = rows[0]; snapshot(current,db);
-            db->execSqlSync("UPDATE pastes SET title=?,content=?,language=?,updated_at=CURRENT_TIMESTAMP,revision=revision+1 WHERE id=?",
-                value(saved,"title"),value(saved,"content"),value(saved,"language"),id);
+            const auto saved = rows[0]; const auto content = value(saved,"content");
+            reserveEdit(req,db,current,content); snapshot(current,db);
+            db->execSqlSync("UPDATE pastes SET bytes=?,title=?,content=?,language=?,updated_at=CURRENT_TIMESTAMP,revision=revision+1 WHERE id=?",
+                storage::cost(content),value(saved,"title"),content,value(saved,"language"),id);
             Json::Value tagUpdate; tagUpdate["tags"] = parseTags(value(saved,"tags_json")); tags(db,id,tagUpdate);
             return versioned(serialize(find(db,id),db,false));
         });
